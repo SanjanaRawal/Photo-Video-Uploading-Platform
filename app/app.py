@@ -1,0 +1,135 @@
+from fastapi import FastAPI
+from fastapi import HTTPException #to raise errors
+from fastapi import File, UploadFile, Form, Depends
+from app.schemas import PostCreate, PostResponse
+from app.db import Post, create_db_and_tables, get_async_session
+from sqlalchemy.ext.asyncio import AsyncSession
+from contextlib import asynccontextmanager
+from sqlalchemy import select
+from app.images import imagekit
+# from imagekitio.models.UploadFileRequestOptions import UploadFileRequestOptions
+import shutil
+import os
+import uuid
+import tempfile
+
+@asynccontextmanager
+async def lifespan(app: FastAPI) :
+    await create_db_and_tables()
+    yield
+
+app = FastAPI(lifespan=lifespan)
+
+@app.post("/upload")
+async def upload_file(
+        file: UploadFile = File(...),
+        caption: str = Form(""),
+        session: AsyncSession = Depends(get_async_session)
+) :
+    temp_file_path = None
+
+    try:
+        suffix = os.path.splitext(file.filename or "")[1]
+        with tempfile.NamedTemporaryFile(delete=False, suffix=suffix) as temp_file:
+            temp_file_path = temp_file.name
+            shutil.copyfileobj(file.file, temp_file)
+
+        with open(temp_file_path, "rb") as f:
+            upload_result = imagekit.files.upload(
+                file=f,
+                file_name=file.filename,
+                use_unique_file_name=True,
+                tags=["backend-upload"],
+            )
+
+        if upload_result.url:
+            post = Post(
+                caption=caption,
+                url=upload_result.url,
+                file_type= "video" if file.content_type.startswith("video/") else "image" ,
+                file_name= upload_result.name
+            )
+            session.add(post)
+            await session.commit()
+            await session.refresh(post)
+            return post
+    except Exception as e :
+        raise HTTPException(status_code=500, detail=str(e))
+    finally :
+        if temp_file_path and os.path.exists(temp_file_path) :
+            os.unlink(temp_file_path)
+        file.file.close()
+
+@app.get("/feed")
+async def get_feed(
+        session: AsyncSession = Depends(get_async_session)
+) :
+    result = await session.execute(select(Post).order_by(Post.created_at.desc()))
+    posts = [row[0] for row in result.all()]
+
+    posts_data = []
+    for post in posts :
+        posts_data.append(
+            {
+                "id" : str(post.id),
+                "caption" : post.caption,
+                "url" : post.url,
+                "file_type" : post.file_type,
+                "file_name" : post.file_name,
+                "created_at" : post.created_at.isoformat()
+            }
+        )
+    return {"posts": posts_data}
+
+
+
+
+
+
+
+
+
+
+#
+# text_posts = {
+#     1:{
+#         "title" : "New Post",
+#         "content" : "Cool Test Post"
+#     },
+#     2 : {
+#         "title" : "Python Tip",
+#         "content" : "Use list comprehensions for cleaner loops.0"
+#     },
+#     3 : {
+#         "title" : "Daily Motivation",
+#         "content" : "Consistency beats intensity every time"
+#     },
+#     4 : {
+#         "title" : "Fun Fact",
+#         "content" : "The first computer bug was an actual moth found in a Harvard Mark II."
+#     },
+#     5 : {
+#         "title" : "Update",
+#         "content" : "Just launched my project! Excited to share more soon."
+#     }
+#
+#
+# }
+#
+# @app.get("/posts") #path parameter
+# def get_all_posts(limit: int=None) : #query parameter
+#     if limit :
+#         return list(text_posts.values())[:limit]
+#     return text_posts
+#
+# @app.get("/posts/{id}") #dynamic value that we can adjust to get individual post
+# def get_post(id: int) -> PostResponse :
+#     if id not in text_posts:
+#         raise HTTPException(status_code=404, detail="Post not found")
+#     return text_posts.get(id)
+#
+# @app.post("/posts")
+# def create_post(post: PostCreate) -> PostResponse : #receive request body
+#     new_post =  {"title": post.title, "content" : post.content}
+#     text_posts[max(text_posts.keys()) + 1] = new_post
+#     return new_post
